@@ -1,0 +1,89 @@
+"""
+Export current Bell_* Placements from the active FreeCAD document back into
+data/sandbach-bells.json.
+
+Workflow:
+  1. Nudge/rotate Bell_<n>_<note> (or Bell_<n>_<note>_Swing) in FreeCAD's GUI.
+  2. Run sandbuild_export.FCMacro.
+  3. Inspect `git diff data/sandbach-bells.json` and commit when happy.
+"""
+
+from pathlib import Path
+import sys
+
+_MACRO_FILE = globals().get("__file__", str(Path.home() / "Code" / "sandbuild" / "macros" / "sandbuild_export.FCMacro"))
+_HERE = Path(_MACRO_FILE).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import FreeCAD as App
+
+from sandbuild_common import (
+    find_data_file,
+    load_data,
+    mm_to_tower,
+    save_data,
+    z_deg_to_clock,
+)
+
+
+def main():
+    doc = App.ActiveDocument
+    if doc is None:
+        App.Console.PrintError("sandbuild export: no active FreeCAD document.\n")
+        return
+
+    data_path = find_data_file(_MACRO_FILE)
+    data = load_data(data_path)
+    x_pos_left = bool(data["conventions"].get("x_positive_left", True))
+
+    changed = []
+    for bell in data["bells"]:
+        num = int(bell["num"])
+        safe_note = bell["note"].replace(" ", "_")
+        tag = f"Bell_{num}_{safe_note}"
+        root = doc.getObject(tag)
+        if root is None:
+            App.Console.PrintWarning(f"sandbuild export: {tag} not found in document, skipping.\n")
+            continue
+
+        base = root.Placement.Base
+        new_x, new_y, new_z = mm_to_tower(base.x, base.y, base.z, x_pos_left)
+
+        # Extract Z rotation from Euler angles (yaw, pitch, roll in FreeCAD = Z, Y, X)
+        yaw_deg, _, _ = root.Placement.Rotation.toEuler()
+        new_ori = z_deg_to_clock(yaw_deg)
+
+        swing_obj = doc.getObject(f"{tag}_Swing")
+        new_swing = bell.get("swing_deg", 0.0)
+        if swing_obj is not None:
+            _, pitch_deg, _ = swing_obj.Placement.Rotation.toEuler()
+            new_swing = round(pitch_deg, 1)
+
+        old_vals = (
+            bell["x_in"],
+            bell["y_in"],
+            bell.get("z_in", 0.0),
+            bell["clock_ori"],
+            bell.get("swing_deg", 0.0),
+        )
+        new_vals = (new_x, new_y, new_z, new_ori, new_swing)
+
+        if old_vals != new_vals:
+            bell["x_in"] = new_x
+            bell["y_in"] = new_y
+            bell["z_in"] = new_z
+            bell["clock_ori"] = new_ori
+            bell["swing_deg"] = new_swing
+            changed.append((num, old_vals, new_vals))
+
+    save_data(data_path, data)
+    if changed:
+        App.Console.PrintMessage(f"sandbuild export: updated {len(changed)} bell(s) in {data_path}:\n")
+        for num, old_v, new_v in changed:
+            App.Console.PrintMessage(f"  Bell {num}: {old_v} -> {new_v}\n")
+    else:
+        App.Console.PrintMessage(f"sandbuild export: no position changes; {data_path} unchanged.\n")
+
+
+main()

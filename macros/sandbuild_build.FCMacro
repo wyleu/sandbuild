@@ -1,0 +1,296 @@
+"""
+Build the Sandbach_Bells FreeCAD document from data/sandbach-bells.json.
+
+Run from FreeCAD: Macro -> Macros... -> sandbuild_build.FCMacro -> Execute.
+"""
+
+from pathlib import Path
+import sys
+
+_MACRO_FILE = globals().get("__file__", str(Path.home() / "Code" / "sandbuild" / "macros" / "sandbuild_build.FCMacro"))
+_HERE = Path(_MACRO_FILE).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import FreeCAD as App
+import Part
+
+from sandbuild_common import (
+    BELL_COLOURS,
+    CLOCK_DEG,
+    INCH,
+    find_data_file,
+    load_data,
+    tower_to_mm,
+)
+
+
+class BellGeometry:
+    """Stateless geometry builders in a bell's local coordinate system."""
+
+    @staticmethod
+    def bell(r_mouth: float, height: float, crown_above_axle: float):
+        pts = [
+            App.Vector(0.00 * r_mouth, 0.0, 1.00 * height),
+            App.Vector(0.38 * r_mouth, 0.0, 0.98 * height),
+            App.Vector(0.48 * r_mouth, 0.0, 0.90 * height),
+            App.Vector(0.52 * r_mouth, 0.0, 0.62 * height),
+            App.Vector(0.64 * r_mouth, 0.0, 0.36 * height),
+            App.Vector(0.84 * r_mouth, 0.0, 0.16 * height),
+            App.Vector(1.00 * r_mouth, 0.0, 0.00 * height),
+            App.Vector(0.88 * r_mouth, 0.0, 0.02 * height),
+            App.Vector(0.74 * r_mouth, 0.0, 0.16 * height),
+            App.Vector(0.56 * r_mouth, 0.0, 0.38 * height),
+            App.Vector(0.44 * r_mouth, 0.0, 0.64 * height),
+            App.Vector(0.38 * r_mouth, 0.0, 0.84 * height),
+            App.Vector(0.00 * r_mouth, 0.0, 0.88 * height),
+            App.Vector(0.00 * r_mouth, 0.0, 1.00 * height),
+        ]
+        shape = Part.Face(Part.makePolygon(pts)).revolve(
+            App.Vector(0, 0, 0), App.Vector(0, 0, 1), 360
+        )
+        shape.translate(App.Vector(0.0, 0.0, crown_above_axle - height))
+        return shape
+
+    @staticmethod
+    def clapper(r_mouth: float, height: float, crown_above_axle: float):
+        top_z = crown_above_axle - 0.14 * height
+        ball_z = crown_above_axle - 0.88 * height
+        shaft_len = top_z - ball_z
+        shaft_r = max(r_mouth * 0.04, 0.5 * INCH)
+        ball_r = max(r_mouth * 0.13, 1.5 * INCH)
+
+        shaft = Part.makeCylinder(shaft_r, shaft_len)
+        shaft.translate(App.Vector(0.0, 0.0, ball_z))
+        ball = Part.makeSphere(ball_r, App.Vector(0.0, 0.0, ball_z))
+        return Part.makeCompound([shaft, ball])
+
+    @staticmethod
+    def wheel(r_wheel: float, y_offset: float, d: dict):
+        thickness = d["wheel_thickness_in"] * INCH
+        rim_w = d["wheel_rim_width_in"] * INCH
+        hub_r = d["wheel_hub_radius_in"] * INCH
+        spoke_w = d["wheel_spoke_width_in"] * INCH
+        num_spokes = int(d["wheel_spokes"])
+        spoke_t = thickness * 0.6
+
+        rim = Part.makeCylinder(r_wheel, thickness).cut(
+            Part.makeCylinder(r_wheel - rim_w, thickness)
+        )
+        rim.translate(App.Vector(0.0, 0.0, -thickness / 2.0))
+
+        hub_t = thickness * 1.3
+        hub = Part.makeCylinder(hub_r, hub_t)
+        hub.translate(App.Vector(0.0, 0.0, -hub_t / 2.0))
+
+        parts = [rim, hub]
+        spoke_len = r_wheel - rim_w * 0.5
+        for i in range(num_spokes):
+            spoke = Part.makeBox(spoke_len, spoke_w, spoke_t)
+            spoke.translate(App.Vector(0.0, -spoke_w / 2.0, -spoke_t / 2.0))
+            spoke.rotate(App.Vector(0, 0, 0), App.Vector(0, 0, 1), i * (360.0 / num_spokes))
+            parts.append(spoke)
+
+        shape = Part.makeCompound(parts)
+        shape.rotate(App.Vector(0, 0, 0), App.Vector(1, 0, 0), 90.0)
+        shape.translate(App.Vector(0.0, y_offset, 0.0))
+        return shape
+
+    @staticmethod
+    def cranked_headstock(r_mouth: float, crown_above: float, y_far: float, y_wheel: float, d: dict):
+        axle_r = d["axle_radius_in"] * INCH
+        pad = (d["bearing_width_in"] * 0.6) * INCH
+        y_start = y_far - pad
+        length = (y_wheel + pad) - y_start
+
+        axle = Part.makeCylinder(axle_r, length)
+        axle.rotate(App.Vector(0, 0, 0), App.Vector(1, 0, 0), -90.0)
+        axle.translate(App.Vector(0.0, y_start, 0.0))
+
+        bridge_w = 5.0 * INCH
+        bridge_h = 5.0 * INCH
+        cheek_y = r_mouth * 0.62
+        z_top = crown_above + 1.0 * INCH
+        bridge = Part.makeBox(
+            bridge_w, 2.0 * cheek_y, bridge_h,
+            App.Vector(-bridge_w / 2.0, -cheek_y, z_top),
+        )
+
+        cheek_t = 2.5 * INCH
+        cheek_h = (z_top + bridge_h) + 2.0 * INCH
+        cheek_pos = Part.makeBox(
+            bridge_w, cheek_t, cheek_h,
+            App.Vector(-bridge_w / 2.0, cheek_y - cheek_t, -2.0 * INCH),
+        )
+        cheek_neg = Part.makeBox(
+            bridge_w, cheek_t, cheek_h,
+            App.Vector(-bridge_w / 2.0, -cheek_y, -2.0 * INCH),
+        )
+        return Part.makeCompound([axle, bridge, cheek_pos, cheek_neg])
+
+    @staticmethod
+    def stay(r_mouth: float, crown_above: float, d: dict):
+        sw = d["stay_width_in"] * INCH
+        st = d["stay_thickness_in"] * INCH
+        sh = d["stay_height_in"] * INCH
+        y_cheek = -(r_mouth * 0.62 + st)
+        return Part.makeBox(sw, st, sh, App.Vector(-sw / 2.0, y_cheek, crown_above))
+
+    @staticmethod
+    def bearing_housing(y_pos: float, d: dict):
+        bx = d["bearing_length_in"] * INCH
+        by = d["bearing_width_in"] * INCH
+        bz = d["bearing_height_in"] * INCH
+        block = Part.makeBox(bx, by, bz)
+        block.translate(App.Vector(-bx / 2.0, y_pos - by / 2.0, -bz * 0.65))
+        return block
+
+
+def _add_feature(doc, parent, name: str, shape, colour):
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = shape
+    parent.addObject(obj)
+    if App.GuiUp:
+        obj.ViewObject.ShapeColor = colour
+    return obj
+
+
+def build_bell(doc, bell: dict, defaults: dict, x_pos_left: bool):
+    num = int(bell["num"])
+    safe_note = bell["note"].replace(" ", "_")
+    tag = f"Bell_{num}_{safe_note}"
+    colour = BELL_COLOURS.get(num, (0.6, 0.6, 0.6))
+
+    r_bell = (bell["bell_diam_in"] * INCH) / 2.0
+    h_bell = (bell["bell_diam_in"] * defaults["bell_height_ratio"]) * INCH
+    r_wheel = (bell["wheel_diam_in"] * INCH) / 2.0
+    crown_above = defaults["crown_above_axle_in"] * INCH
+
+    if bell.get("wheel_offset_in") is not None:
+        w_off = bell["wheel_offset_in"] * INCH
+    elif defaults.get("wheel_offset_in") is not None:
+        w_off = defaults["wheel_offset_in"] * INCH
+    else:
+        w_off = r_bell + defaults["wheel_clearance_in"] * INCH
+
+    y_wh = w_off + (defaults["wheel_thickness_in"] / 2.0 + defaults["bearing_clearance_in"]) * INCH
+    y_far = -(r_bell + defaults["bearing_clearance_in"] * INCH)
+
+    pos = App.Vector(*tower_to_mm(bell["x_in"], bell["y_in"], bell.get("z_in", 0.0), x_pos_left))
+    z_deg = CLOCK_DEG[int(bell["clock_ori"])]
+
+    root = doc.addObject("App::Part", tag)
+    root.Placement = App.Placement(pos, App.Rotation(App.Vector(0, 0, 1), z_deg))
+
+    bearings = doc.addObject("App::Part", f"{tag}_Bearings")
+    root.addObject(bearings)
+    _add_feature(doc, bearings, f"Bearing_WheelSide_{num}", BellGeometry.bearing_housing(y_wh, defaults), (0.25, 0.27, 0.30))
+    _add_feature(doc, bearings, f"Bearing_FarSide_{num}", BellGeometry.bearing_housing(y_far, defaults), (0.25, 0.27, 0.30))
+
+    swing = doc.addObject("App::Part", f"{tag}_Swing")
+    swing.Placement = App.Placement(
+        App.Vector(0, 0, 0),
+        App.Rotation(App.Vector(0, 1, 0), float(bell.get("swing_deg", 0.0))),
+    )
+    root.addObject(swing)
+
+    _add_feature(doc, swing, f"Bell_Body_{num}", BellGeometry.bell(r_bell, h_bell, crown_above), colour)
+    _add_feature(doc, swing, f"Clapper_{num}", BellGeometry.clapper(r_bell, h_bell, crown_above), (0.22, 0.22, 0.24))
+    _add_feature(doc, swing, f"Headstock_{num}", BellGeometry.cranked_headstock(r_bell, crown_above, y_far, y_wh, defaults), (0.18, 0.36, 0.25))
+    _add_feature(doc, swing, f"Stay_{num}", BellGeometry.stay(r_bell, crown_above, defaults), (0.88, 0.80, 0.65))
+    _add_feature(doc, swing, f"Wheel_{num}", BellGeometry.wheel(r_wheel, w_off, defaults), (0.72, 0.56, 0.36))
+    return root
+
+
+def build_frame(doc, data: dict):
+    bells = data["bells"]
+    d = data["defaults"]
+    x_pos_left = bool(data["conventions"].get("x_positive_left", True))
+    opts = data.get("options", {})
+
+    frame = doc.addObject("App::Part", "BellFrame")
+    pts = [tower_to_mm(b["x_in"], b["y_in"], b.get("z_in", 0.0), x_pos_left) for b in bells]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    zs = [p[2] for p in pts]
+
+    pad = 32.0 * INCH
+    z_sill = min(zs) - (d["bearing_height_in"] * 0.65 + 1.0) * INCH
+    beam_w = 6.0 * INCH
+    beam_h = 8.0 * INCH
+    x0, x1 = min(xs) - pad, max(xs) + pad
+    y0, y1 = min(ys) - pad, max(ys) + pad
+
+    sills = [
+        Part.makeBox(x1 - x0, beam_w, beam_h, App.Vector(x0, y0 - beam_w / 2.0, z_sill - beam_h)),
+        Part.makeBox(x1 - x0, beam_w, beam_h, App.Vector(x0, y1 - beam_w / 2.0, z_sill - beam_h)),
+        Part.makeBox(beam_w, y1 - y0, beam_h, App.Vector(x0 - beam_w / 2.0, y0, z_sill - beam_h)),
+        Part.makeBox(beam_w, y1 - y0, beam_h, App.Vector(x1 - beam_w / 2.0, y0, z_sill - beam_h)),
+    ]
+    obj = doc.addObject("Part::Feature", "Frame_Perimeter_Placeholder")
+    obj.Shape = Part.makeCompound(sills)
+    frame.addObject(obj)
+    if App.GuiUp:
+        obj.ViewObject.ShapeColor = (0.28, 0.25, 0.22)
+        obj.ViewObject.Transparency = 40
+
+    if opts.get("show_door_corner", True):
+        door_x = x0 if x_pos_left else x1
+        door_y = y1
+        door_len = 36.0 * INCH
+        door_t = 4.0 * INCH
+        door_h = 4.0 * INCH
+        door = Part.makeBox(door_len, door_t, door_h)
+        door.translate(App.Vector(-door_len / 2.0, -door_t / 2.0, z_sill - door_h))
+        door.rotate(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 45.0 if x_pos_left else -45.0)
+        inward = 16.0 * INCH
+        dx = inward if x_pos_left else -inward
+        door.translate(App.Vector(door_x + dx, door_y - inward, 0.0))
+        door_obj = doc.addObject("Part::Feature", "Door_Access_45deg")
+        door_obj.Shape = door
+        frame.addObject(door_obj)
+        if App.GuiUp:
+            door_obj.ViewObject.ShapeColor = (0.20, 0.65, 0.75)
+
+    return frame
+
+
+def main():
+    data_path = find_data_file(_MACRO_FILE)
+    data = load_data(data_path)
+    x_pos_left = bool(data["conventions"].get("x_positive_left", True))
+
+    doc_name = "Sandbach_Bells"
+    if doc_name in App.listDocuments():
+        App.closeDocument(doc_name)
+    doc = App.newDocument(doc_name)
+
+    build_frame(doc, data)
+    for bell in data["bells"]:
+        build_bell(doc, bell, data["defaults"], x_pos_left)
+
+    if data.get("options", {}).get("show_hub_centreline", True) and data["bells"]:
+        guides = doc.addObject("App::DocumentObjectGroup", "Guides")
+        ys = [b["y_in"] * INCH for b in data["bells"]]
+        pad = 36.0 * INCH
+        line_obj = doc.addObject("Part::Feature", "Hub_Centreline")
+        line_obj.Shape = Part.makeLine(
+            App.Vector(0.0, min(ys) - pad, 0.0),
+            App.Vector(0.0, max(ys) + pad, 0.0),
+        )
+        guides.addObject(line_obj)
+        if App.GuiUp:
+            line_obj.ViewObject.LineColor = (1.0, 0.2, 0.2)
+            line_obj.ViewObject.LineWidth = 2.0
+
+    doc.recompute()
+    App.Console.PrintMessage(f"sandbuild: built {len(data['bells'])} bells from {data_path}\n")
+
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        view = Gui.ActiveDocument.ActiveView
+        view.viewIsometric()
+        view.fitAll()
+
+
+main()
